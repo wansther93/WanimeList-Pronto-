@@ -1,0 +1,187 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isMasterAdminEmail() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && (
+          hashing.sha256(request.auth.token.email.lower().toUtf8()).toHexString().lower() == '2b9cdc4a80571e07e5c24bd41315e1db5e686ed80dda7f820a1913b2a3439ca4'
+          || hashing.sha256(request.auth.token.email.lower().toUtf8()).toHexString().lower() == '8794443c1d5f60a5583bf7c5bc5c7ab02d8352ccce818c60cffb6e3d1fc1ab6d'
+        );
+    }
+
+    function isDevAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        isMasterAdminEmail()
+      );
+    }
+
+    function isDocOwner(docData) {
+      return isSignedIn() && (
+        docData.userId == request.auth.uid ||
+        (request.auth.token.email_verified == true && docData.userId == request.auth.token.email) ||
+        isDevAdmin()
+      );
+    }
+
+    function isValidAnimeMetadata(data) {
+      return data.keys().hasAll(['metaKey', 'updatedAt'])
+        && data.keys().hasOnly([
+          'metaKey',
+          'mal_id',
+          'titleKey',
+          'characters',
+          'themes',
+          'streamingLinks',
+          'recommendations',
+          'bannerUrl',
+          'trailerUrl',
+          'synopsis',
+          'updatedAt'
+        ])
+        && data.metaKey is string && data.metaKey.size() >= 1 && data.metaKey.size() <= 160
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('mal_id' in data) || data.mal_id == null || data.mal_id is number)
+        && (!('titleKey' in data) || data.titleKey == null || (data.titleKey is string && data.titleKey.size() <= 300))
+        && (!('characters' in data) || (data.characters is list && data.characters.size() <= 40))
+        && (!('themes' in data) || (data.themes is list && data.themes.size() <= 60))
+        && (!('streamingLinks' in data) || (data.streamingLinks is list && data.streamingLinks.size() <= 30))
+        && (!('recommendations' in data) || (data.recommendations is list && data.recommendations.size() <= 30))
+        && (!('bannerUrl' in data) || data.bannerUrl == null || (data.bannerUrl is string && data.bannerUrl.size() <= 1000))
+        && (!('trailerUrl' in data) || data.trailerUrl == null || (data.trailerUrl is string && data.trailerUrl.size() <= 1000))
+        && (!('synopsis' in data) || data.synopsis == null || (data.synopsis is string && data.synopsis.size() <= 8000));
+    }
+
+    function isValidPublicProfile(data) {
+      return !('email' in data)
+        && (!('isDeveloperAdmin' in data) || data.isDeveloperAdmin == false || isDevAdmin())
+        && (!('publicUsername' in data) || (data.publicUsername is string && data.publicUsername.size() <= 80))
+        && (!('publicUsernameLower' in data) || (data.publicUsernameLower is string && data.publicUsernameLower.size() <= 80))
+        && (!('following' in data) || (data.following is list && data.following.size() <= 1000));
+    }
+
+    function isValidReviewLikeToggle() {
+      let oldLiked = existing().get('likedBy', []);
+      let newLiked = incoming().likedBy;
+      return incoming().diff(existing()).affectedKeys().hasOnly(['likedBy', 'likesCount'])
+        && newLiked is list
+        && newLiked.size() <= 5000
+        && incoming().likesCount is number
+        && incoming().likesCount == newLiked.size()
+        && (
+          (
+            !(request.auth.uid in oldLiked)
+            && (request.auth.uid in newLiked)
+            && newLiked.hasAll(oldLiked)
+            && newLiked.size() == oldLiked.size() + 1
+          )
+          ||
+          (
+            (request.auth.uid in oldLiked)
+            && !(request.auth.uid in newLiked)
+            && oldLiked.hasAll(newLiked)
+            && newLiked.size() == oldLiked.size() - 1
+          )
+        );
+    }
+
+    // Coleção de teste para validação de conectividade
+    match /test/{testId} {
+      allow read: if true;
+      allow write: if isSignedIn();
+    }
+
+    // Coleção protegida de administradores do sistema
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && (request.auth.uid == adminId || isDevAdmin());
+      allow list: if isDevAdmin();
+      allow create, update: if isSignedIn() && (
+        (request.auth.uid == adminId && isMasterAdminEmail()) ||
+        isDevAdmin()
+      );
+      allow delete: if isDevAdmin();
+    }
+
+    // Coleção de animes: leitura para listas públicas e compartilhamento, e escrita pelo dono ou admin
+    match /animes/{animeId} {
+      allow read: if true;
+      allow create: if isSignedIn() && (
+        incoming().userId == request.auth.uid ||
+        (request.auth.token.email_verified == true && incoming().userId == request.auth.token.email) ||
+        isDevAdmin()
+      );
+      allow update: if isSignedIn()
+        && (isDocOwner(existing()) || isDevAdmin())
+        && (!('userId' in incoming()) || incoming().userId == existing().userId || isDevAdmin());
+      allow delete: if isSignedIn() && (
+        isDocOwner(existing()) ||
+        isDevAdmin()
+      );
+    }
+
+    // Catálogo automático compartilhado de metadados públicos das APIs (dubladores, músicas, streaming, recomendações)
+    match /anime_metadata/{metaKey} {
+      allow get: if isValidId(metaKey);
+      allow list: if false;
+      allow create, update: if isSignedIn() && isValidId(metaKey) && isValidAnimeMetadata(incoming());
+      allow delete: if isDevAdmin();
+    }
+
+    // Coleção de perfis públicos de usuário (e-mail protegido / proibido neste documento)
+    match /user_profiles/{userId} {
+      allow read: if true;
+      allow create, update: if isSignedIn()
+        && (
+          request.auth.uid == userId ||
+          (request.auth.token.email_verified == true && request.auth.token.email == userId) ||
+          isDevAdmin()
+        )
+        && isValidPublicProfile(incoming());
+      allow delete: if isSignedIn() && (
+        request.auth.uid == userId ||
+        isDevAdmin()
+      );
+    }
+
+    // Coleção de avaliações e reviews comunitárias (autor edita/exclui; usuários autenticados podem apenas curtir/descurtir)
+    match /anime_reviews/{reviewId} {
+      allow read: if true;
+      allow create: if isSignedIn()
+        && (incoming().userId == request.auth.uid || isDevAdmin())
+        && incoming().content is string
+        && incoming().content.size() >= 1
+        && incoming().content.size() <= 10000;
+      allow update: if isSignedIn() && (
+        ((isDocOwner(existing()) || isDevAdmin()) && (!('userId' in incoming()) || incoming().userId == existing().userId || isDevAdmin())) ||
+        isValidReviewLikeToggle()
+      );
+      allow delete: if isSignedIn() && (
+        isDocOwner(existing()) ||
+        isDevAdmin()
+      );
+    }
+  }
+}
